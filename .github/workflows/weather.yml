@@ -1,0 +1,321 @@
+name: 현장 기상 자료 수집
+
+# 한국시간 06:05~19:35 사이 30분마다 실행 (GitHub 예약 실행은 몇 분 늦을 수 있음)
+on:
+  schedule:
+    - cron: "5,35 21-23 * * *"
+    - cron: "5,35 0-10 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: weather
+  cancel-in-progress: false
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 위치·예보 수집
+        env:
+          NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
+          NOTION_DB_ID: 426632dc-29c0-8123-8610-fff20862eb80
+        run: |
+          cat > fetch.py <<'PYEOF'
+          # 현장 기상 브리핑 자료 수집 (GitHub Actions에서 실행)
+          # 1) Notion '현장 위치 기록' 최신 행에서 휴대폰 위치를 읽고
+          # 2) 기상청 동네예보 + Open-Meteo 5개 모델(ECMWF IFS/AIFS, UKMO, ICON, JMA)을 받아
+          # 3) 브리핑 페이지용 data.json 과 알림용 요약(brief)을 만든다.
+          import json, math, os, re, sys, time, urllib.request, urllib.parse
+          from datetime import datetime, timedelta, timezone
+
+          KST = timezone(timedelta(hours=9))
+          NOW = datetime.now(KST)
+          DB_ID = os.environ.get("NOTION_DB_ID", "426632dc-29c0-8123-8610-fff20862eb80")
+          TOKEN = os.environ.get("NOTION_TOKEN", "")
+          DEFAULT = (34.46, 127.45, "고흥 나로 현장")
+          UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+          W = {"ifs": .25, "kma": .25, "aifs": .15, "ukmo": .15, "icon": .10, "jma": .10}
+          MODELS = {"ifs": "ecmwf_ifs025", "aifs": "ecmwf_aifs025_single", "ukmo": "ukmo_seamless", "icon": "icon_seamless", "jma": "jma_seamless"}
+          errors = []
+
+
+          def http(url, data=None, headers=None, tries=3):
+              h = {"User-Agent": UA}
+              h.update(headers or {})
+              last = None
+              for i in range(tries):
+                  try:
+                      req = urllib.request.Request(url, data=data, headers=h)
+                      with urllib.request.urlopen(req, timeout=40) as r:
+                          return r.read().decode("utf-8")
+                  except Exception as e:  # noqa
+                      last = e
+                      time.sleep(3 * (i + 1))
+              raise last
+
+
+          def r1(x):
+              return None if x is None else math.floor(x * 10 + 0.5) / 10
+
+
+          def pfloat(s):
+              """JavaScript parseFloat 과 같은 동작"""
+              if s is None:
+                  return None
+              s = str(s).strip()
+              if s in ("", "-"):
+                  return None
+              m = re.match(r"[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?", s)
+              return float(m.group(0)) if m else None
+
+
+          def pnum(s):
+              s = re.sub(r"[^0-9.~\-]", "", "" if s is None else str(s))
+              if not s or s == "-":
+                  return 0
+              if s.startswith("~"):
+                  return 0.5
+              if "~" in s:
+                  a, b = s.split("~")[:2]
+                  try:
+                      return (float(a) + float(b)) / 2
+                  except ValueError:
+                      return 0
+              try:
+                  return float(s)
+              except ValueError:
+                  return 0
+
+
+          # ---------- 1) 위치 ----------
+          def get_location():
+              lat, lon, name = DEFAULT
+              info = {"lat": lat, "lon": lon, "source": "기본 위치", "time": None, "acc": None, "method": "기본 위치"}
+              if not TOKEN:
+                  errors.append("NOTION_TOKEN 없음 → 기본 위치")
+                  return info
+              try:
+                  body = json.dumps({"sorts": [{"timestamp": "created_time", "direction": "descending"}], "page_size": 5}).encode()
+                  res = json.loads(http(f"https://api.notion.com/v1/databases/{DB_ID}/query", body, {
+                      "Authorization": f"Bearer {TOKEN}", "Notion-Version": "2022-06-28", "Content-Type": "application/json"}))
+                  for row in res.get("results", []):
+                      p = row["properties"]
+                      la = (p.get("위도") or {}).get("number")
+                      lo = (p.get("경도") or {}).get("number")
+                      if la is None or lo is None:
+                          continue
+                      title = "".join(t.get("plain_text", "") for t in (p.get("기록") or {}).get("title", []))
+                      if title.startswith("초기값"):
+                          continue
+                      t = datetime.fromisoformat(row["created_time"].replace("Z", "+00:00")).astimezone(KST)
+                      m = re.search(r"위치시각 (\d\d)/(\d\d) (\d\d):(\d\d)", title)
+                      if m:
+                          t = NOW.replace(month=int(m[1]), day=int(m[2]), hour=int(m[3]), minute=int(m[4]), second=0, microsecond=0)
+                          if t > NOW + timedelta(hours=1):
+                              t = t.replace(year=t.year - 1)
+                      age_h = (NOW - t).total_seconds() / 3600
+                      src = "MacroDroid" if "MacroDroid" in title else "SmartThings Find" if "SmartThings" in title else "기록"
+                      acc = (p.get("정확도(m)") or {}).get("number")
+                      info = {"lat": round(la, 4), "lon": round(lo, 4), "source": src, "time": t.strftime("%m/%d %H:%M"),
+                              "age_h": round(age_h, 1), "acc": acc,
+                              "method": "GPS" if age_h <= 3 else f"이전 GPS 기록 ({t.strftime('%m/%d %H:%M')})"}
+                      return info
+                  errors.append("Notion에 좌표 행 없음 → 기본 위치")
+              except Exception as e:  # noqa
+                  errors.append(f"Notion 위치 조회 실패: {e}")
+              return info
+
+
+          # ---------- 2) 기상청 ----------
+          def kma_grid(lat, lon):
+              RE, GRID, D = 6371.00877, 5, math.pi / 180
+              re_, s1, s2, ol, oa = RE / GRID, 30 * D, 60 * D, 126 * D, 38 * D
+              sn = math.log(math.cos(s1) / math.cos(s2)) / math.log(math.tan(math.pi * .25 + s2 * .5) / math.tan(math.pi * .25 + s1 * .5))
+              sf = math.pow(math.tan(math.pi * .25 + s1 * .5), sn) * math.cos(s1) / sn
+              ro = re_ * sf / math.pow(math.tan(math.pi * .25 + oa * .5), sn)
+              ra = re_ * sf / math.pow(math.tan(math.pi * .25 + lat * D * .5), sn)
+              th = lon * D - ol
+              if th > math.pi: th -= 2 * math.pi
+              if th < -math.pi: th += 2 * math.pi
+              th *= sn
+              return math.floor(ra * math.sin(th) + 43 + .5), math.floor(ro - ra * math.cos(th) + 136 + .5)
+
+
+          def get_kma(lat, lon):
+              empty = {"place": "", "hourly": [], "daily": []}
+              try:
+                  x, y = kma_grid(lat, lon)
+                  ref = {"Referer": "https://www.weather.go.kr/w/index.do"}
+                  zone = json.loads(http(f"https://www.weather.go.kr/w/rest/zone/find/dong.do?x={x}&y={y}&lat={lat}&lon={lon}&lang=kor", headers=ref))[0]
+                  html = http(f"https://www.weather.go.kr/w/wnuri-fct2021/main/digital-forecast.do?code={zone['code']}&unit=m%2Fs&hr1=Y", headers=ref)
+                  arr = json.loads(re.search(r"const rawDailyItems = (\[.*?\]);\s*\n", html, re.S).group(1))
+                  hourly, daily = [], []
+                  for d in arr:
+                      daily.append([d.get("date"), pfloat(d.get("tmnText")), pfloat(d.get("tmxText")), pfloat(d.get("popAmText")),
+                                    pfloat(d.get("popPmText")), d.get("weatherAmKo") or "", d.get("weatherPmKo") or ""])
+                      for idx, it in enumerate(d.get("items") or []):
+                          m = re.match(r"^(\d+)시$", str(it.get("time")))
+                          if not m:
+                              continue
+                          dd = d["date"]
+                          if int(m[1]) == 0 and idx > 0:
+                              dd = (datetime.strptime(d["date"], "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
+                          ws = it.get("wsValue")
+                          if ws is None:
+                              ws = pfloat(it.get("ws"))
+                          hourly.append([dd[5:] + "T" + m[1].zfill(2), pfloat(it.get("temp")), pfloat(it.get("pop")), ws,
+                                         pnum(it.get("pcp")), it.get("weatherText") or ""])
+                  seen, dl = set(), []
+                  for r in daily:  # 같은 날짜가 두 번 나오면 첫 번째만
+                      if r[0] not in seen:
+                          seen.add(r[0]); dl.append(r)
+                  return {"place": zone.get("name", ""), "hourly": hourly[:30], "daily": dl[:8]}
+              except Exception as e:  # noqa
+                  errors.append(f"기상청 실패: {e}")
+                  return empty
+
+
+          # ---------- 3) Open-Meteo 5개 모델 ----------
+          def get_models(lat, lon):
+              base = f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&timezone=Asia/Seoul&wind_speed_unit=ms"
+              a = json.loads(http(base + "&forecast_days=7&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,"
+                                  "wind_speed_10m,wind_gusts_10m,wind_direction_10m,precipitation&daily=sunrise,sunset"))
+              hv = "temperature_2m,precipitation,wind_speed_10m,wind_gusts_10m,weather_code"
+              dv = "temperature_2m_min,temperature_2m_max,precipitation_sum,wind_gusts_10m_max,weather_code"
+              b = json.loads(http(base + f"&forecast_days=7&forecast_hours=24&models={','.join(MODELS.values())}&hourly={hv}&daily={dv}"))
+              H, D = {}, {}
+              for k, m in MODELS.items():
+                  H[k] = [[r1(x) for x in (b["hourly"].get(f"{v}_{m}") or [])] for v in hv.split(",")]
+                  D[k] = [[r1(x) for x in (b["daily"].get(f"{v}_{m}") or [])] for v in dv.split(",")]
+              c = a["current"]
+              return {
+                  "updated": c["time"],
+                  "current": {"t": r1(c.get("temperature_2m")), "feels": r1(c.get("apparent_temperature")), "rh": c.get("relative_humidity_2m"),
+                              "code": c.get("weather_code"), "ws": r1(c.get("wind_speed_10m")), "wg": r1(c.get("wind_gusts_10m")),
+                              "wd": c.get("wind_direction_10m"), "p": c.get("precipitation")},
+                  "sun": [[t, a["daily"]["sunrise"][i][11:], a["daily"]["sunset"][i][11:]] for i, t in enumerate(a["daily"]["time"])],
+                  "hours": [t[5:13] for t in b["hourly"]["time"]], "days": b["daily"]["time"], "H": H, "D": D,
+              }
+
+
+          # ---------- 4) 알림용 요약 ----------
+          def wavg(pairs):
+              p = [(v, w) for v, w in pairs if isinstance(v, (int, float))]
+              if not p:
+                  return None
+              return round(sum(v * w for v, w in p) / sum(w for _, w in p), 1)
+
+
+          def vmax(vals):
+              v = [x for x in vals if isinstance(x, (int, float))]
+              return max(v) if v else None
+
+
+          def vmin(vals):
+              v = [x for x in vals if isinstance(x, (int, float))]
+              return min(v) if v else None
+
+
+          def summarize(d):
+              kd = {r[0]: r for r in d["kma"]["daily"]}
+              kh = {r[0]: r for r in d["kma"]["hourly"]}
+              days = []
+              for i, day in enumerate(d.get("days", [])):
+                  g = lambda k, j: (d["D"].get(k) or [[]] * 5)[j][i] if i < len((d["D"].get(k) or [[]] * 5)[j]) else None
+                  kr = kd.get(day)
+                  tmin = wavg([(g(k, 0), W[k]) for k in MODELS] + [((kr or [None] * 3)[1], W["kma"])])
+                  tmax = wavg([(g(k, 1), W[k]) for k in MODELS] + [((kr or [None] * 3)[2], W["kma"])])
+                  ps = {k: g(k, 2) for k in MODELS}
+                  gu = {k: g(k, 3) for k in MODELS}
+                  pop = None if not kr else vmax([kr[3], kr[4]])
+                  days.append({"date": day, "tmin": tmin, "tmax": tmax, "psum": wavg([(ps[k], W[k]) for k in MODELS]),
+                               "psum_by_model": ps, "gust": wavg([(gu[k], W[k]) for k in MODELS]), "gust_model_max": vmax(gu.values()),
+                               "tmin_model_min": vmin([g(k, 0) for k in MODELS]),
+                               "kma_pop": pop, "kma_am": kr[5] if kr else "", "kma_pm": kr[6] if kr else ""})
+              hours = []
+              for i, key in enumerate(d.get("hours", [])):
+                  h = lambda k, j: (d["H"].get(k) or [[]] * 5)[j][i] if i < len((d["H"].get(k) or [[]] * 5)[j]) else None
+                  k_ = kh.get(key)
+                  gu = {k: h(k, 3) for k in MODELS}
+                  hours.append({"key": key, "temp": wavg([(h(k, 0), W[k]) for k in MODELS] + [((k_ or [None] * 2)[1], W["kma"])]),
+                                "pr": wavg([(h(k, 1), W[k]) for k in MODELS] + [((k_ or [None] * 5)[4], W["kma"])]),
+                                "ws": wavg([(h(k, 2), W[k]) for k in MODELS] + [((k_ or [None] * 4)[3], W["kma"])]),
+                                "gust": wavg([(gu[k], W[k]) for k in MODELS]), "gust_model_max": vmax(gu.values()),
+                                "kma_pop": (k_ or [None] * 3)[2], "kma_wx": (k_ or [""] * 6)[5]})
+
+              def window(date, h0, h1, over_midnight=False):
+                  md = date[5:]
+                  nxt = (datetime.strptime(date, "%Y-%m-%d") + timedelta(days=1)).strftime("%m-%d")
+                  sel = []
+                  for x in hours:
+                      dmd, hh = x["key"][:5], int(x["key"][6:8])
+                      if not over_midnight and dmd == md and h0 <= hh <= h1:
+                          sel.append(x)
+                      if over_midnight and ((dmd == md and hh >= h0) or (dmd == nxt and hh <= h1)):
+                          sel.append(x)
+                  if not sel:
+                      return None
+                  gtop = max(sel, key=lambda x: x["gust"] if x["gust"] is not None else -1)
+                  return {"hours": f"{sel[0]['key']}~{sel[-1]['key']}", "n": len(sel),
+                          "gust_max": gtop["gust"], "gust_max_at": gtop["key"], "gust_model_max": vmax([x["gust_model_max"] for x in sel]),
+                          "ws_max": vmax([x["ws"] for x in sel]), "kma_pop_max": vmax([x["kma_pop"] for x in sel]),
+                          "precip_sum": round(sum(x["pr"] or 0 for x in sel), 1),
+                          "temp_min": vmin([x["temp"] for x in sel]),
+                          "temp_max": vmax([x["temp"] for x in sel])}
+
+              today = NOW.strftime("%Y-%m-%d")
+              tomorrow = (NOW + timedelta(days=1)).strftime("%Y-%m-%d")
+              return {"days": days, "windows": {
+                  "today_07_18": window(today, 7, 18), "today_12_18": window(today, 12, 18),
+                  "tonight_18_06": window(today, 18, 6, True), "tomorrow_07_18": window(tomorrow, 7, 18)}}
+
+
+          def main():
+              loc = get_location()
+              kma = get_kma(loc["lat"], loc["lon"])
+              try:
+                  om = get_models(loc["lat"], loc["lon"])
+              except Exception as e:  # noqa
+                  errors.append(f"Open-Meteo 실패: {e}")
+                  om = None
+              place = kma.get("place") or ""
+              short = " ".join(place.split()[-2:]) if place else ("고흥 나로 현장" if loc["source"] == "기본 위치" else "현장")
+              if om is None:  # 모델 자료가 없으면 이전 data.json을 덮어쓰지 않도록 실패 처리
+                  print(json.dumps({"errors": errors}, ensure_ascii=False))
+                  sys.exit(1)
+              # 공개 저장소이므로 좌표는 약 1 km 단위(소수 2자리)로만 남긴다
+              data = {"updated": om["updated"],
+                      "loc": {"name": short, "lat": round(loc["lat"], 2), "lon": round(loc["lon"], 2), "method": loc["method"]},
+                      **{k: om[k] for k in ("current", "sun", "hours", "days", "H", "D")}, "kma": kma}
+              data["brief"] = summarize(data)
+              data["meta"] = {"fetched_at": NOW.strftime("%Y-%m-%dT%H:%M"), "loc_source": loc["source"], "loc_time": loc["time"],
+                              "loc_age_h": loc.get("age_h"), "loc_acc_m": loc["acc"], "kma_ok": bool(kma["daily"]),
+                              "models_ok": [k for k in MODELS if any(v is not None for v in om["D"][k][1])], "errors": errors}
+              os.makedirs("out", exist_ok=True)
+              with open("out/data.json", "w", encoding="utf-8") as f:
+                  json.dump(data, f, ensure_ascii=False)
+              json.load(open("out/data.json", encoding="utf-8"))
+              print(json.dumps(data["meta"], ensure_ascii=False))
+
+
+          if __name__ == "__main__":
+              main()
+          PYEOF
+          python3 fetch.py
+
+      - name: data 브랜치에 저장
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd out
+          git init -q -b data
+          git config user.name "weather-bot"
+          git config user.email "weather-bot"
+          git add data.json
+          git commit -q -m "기상 자료 $(TZ=Asia/Seoul date '+%m/%d %H:%M')"
+          AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git -c http.extraheader="AUTHORIZATION: basic $AUTH" push -q -f "https://github.com/${GITHUB_REPOSITORY}.git" data
